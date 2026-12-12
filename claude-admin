@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# claude-admin: lets the AI assistant (Claude Code, running as your user) use admin rights (sudo) without a
+# password for a limited time, then takes them away again by itself.
+#   claude-admin on [minutes]   default 60, at most 480 (asks for your password once)
+#   claude-admin off            takes it away now
+#   claude-admin status         on or off, and until when
+# Every on/off is written to the system log (journalctl -t claude-admin).
+set -euo pipefail
+F=/etc/sudoers.d/90-claude-temporary
+UNIT=claude-admin-off
+root() { [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"; }
+
+case "${1:-status}" in
+  on)
+    MIN=${2:-60}
+    [[ $MIN =~ ^[0-9]+$ ]] && (( MIN >= 1 && MIN <= 480 )) || { echo "Minutes must be 1 to 480."; exit 1; }
+    root "$@"
+    U=${SUDO_USER:?run it as your normal user, not as root}
+    tmp=$(mktemp)
+    echo "$U ALL=(ALL) NOPASSWD: ALL" > "$tmp"
+    visudo -cqf "$tmp" || { rm -f "$tmp"; echo "Could not write the rule."; exit 1; }
+    install -m 440 -o root -g root "$tmp" "$F"; rm -f "$tmp"
+    systemctl stop "$UNIT.timer" "$UNIT.service" 2>/dev/null || true
+    systemctl reset-failed "$UNIT.timer" "$UNIT.service" 2>/dev/null || true
+    systemd-run --quiet --unit="$UNIT" --on-active="${MIN}m" /bin/rm -f "$F"
+    logger -t claude-admin "on for $MIN minutes for $U"
+    echo "Admin access ON for $U until $(date -d "+$MIN min" '+%H:%M') ($MIN minutes)."
+    ;;
+  off)
+    root "$@"
+    rm -f "$F"
+    systemctl stop "$UNIT.timer" 2>/dev/null || true
+    logger -t claude-admin "off"
+    echo "Admin access OFF."
+    ;;
+  status)
+    if sudo -n -k true 2>/dev/null; then   # -k: ignore a password you typed in the last minutes
+      left=$(systemctl list-timers "$UNIT.timer" --no-legend 2>/dev/null | awk '{print $1, $2, $3}')
+      echo "ON${left:+ (ends $left)}"
+    else
+      echo "OFF"
+    fi
+    ;;
+  *) sed -n '2,7p' "$0"; exit 1 ;;
+esac
