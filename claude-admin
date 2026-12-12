@@ -1,45 +1,76 @@
 #!/usr/bin/env bash
-# claude-admin: lets the AI assistant (Claude Code, running as your user) use admin rights (sudo) without a
-# password for a limited time, then takes them away again by itself.
-#   claude-admin on [minutes]   default 60, at most 480 (asks for your password once)
-#   claude-admin off            takes it away now
-#   claude-admin status         on or off, and until when
-# Every on/off is written to the system log (journalctl -t claude-admin).
+# claude-admin: lets Claude Code (running as your user) use admin rights (sudo) without a password
+# for a limited time. The access ends by itself: sudo refuses it after the end time even if the
+# server restarts or the clean-up timer is lost, and the clean-up timer then removes the rule.
+# Every on/off is written to the system log: journalctl -t claude-admin
 set -euo pipefail
+umask 077
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 F=/etc/sudoers.d/90-claude-temporary
 UNIT=claude-admin-off
-root() { [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"; }
+MAX=480
 
-case "${1:-status}" in
+help() {
+  cat <<EOF
+claude-admin: temporary admin access for Claude
+
+  claude-admin on [minutes]   Turn it on (60 minutes if you leave out the number, up to $MAX)
+  claude-admin off            Turn it off now
+  claude-admin status         Show whether it is on, and until when
+
+  claude-admin 120            Short for: claude-admin on 120
+
+It turns itself off at the end time, also after a restart.
+EOF
+}
+as_root() { [[ $EUID -eq 0 ]] || exec sudo -- "$(readlink -f "$0")" "$@"; }
+remove_rule() {
+  rm -f "$F"
+  systemctl stop "$UNIT.timer" 2>/dev/null || true
+  systemctl reset-failed "$UNIT.timer" "$UNIT.service" 2>/dev/null || true
+}
+
+cmd=${1:-status}
+[[ $cmd =~ ^[0-9]+$ ]] && set -- on "$cmd" && cmd=on
+
+case "$cmd" in
   on)
     MIN=${2:-60}
-    [[ $MIN =~ ^[0-9]+$ ]] && (( MIN >= 1 && MIN <= 480 )) || { echo "Minutes must be 1 to 480."; exit 1; }
-    root "$@"
-    U=${SUDO_USER:?run it as your normal user, not as root}
+    if ! [[ $MIN =~ ^[0-9]+$ ]] || (( MIN < 1 || MIN > MAX )); then
+      echo "The time must be a number of minutes from 1 to $MAX." >&2; exit 1
+    fi
+    as_root "$@"
+    U=${SUDO_USER:-}
+    if [[ -z $U || $U == root ]]; then echo "Run it as your normal user, not as root." >&2; exit 1; fi
+    END=$(date -u -d "+$MIN min" +%Y%m%d%H%M%SZ)
     tmp=$(mktemp)
-    echo "$U ALL=(ALL) NOPASSWD: ALL" > "$tmp"
-    visudo -cqf "$tmp" || { rm -f "$tmp"; echo "Could not write the rule."; exit 1; }
-    install -m 440 -o root -g root "$tmp" "$F"; rm -f "$tmp"
-    systemctl stop "$UNIT.timer" "$UNIT.service" 2>/dev/null || true
-    systemctl reset-failed "$UNIT.timer" "$UNIT.service" 2>/dev/null || true
+    trap 'rm -f "$tmp"' EXIT
+    # NOTAFTER: sudo itself stops honouring the rule at the end time (needs sudo 1.9 or later).
+    echo "$U ALL=(ALL) NOTAFTER=$END NOPASSWD: ALL" > "$tmp"
+    if ! visudo -cqf "$tmp" >/dev/null 2>&1; then
+      echo "This server's sudo is too old for a built-in end time; not turning it on." >&2; exit 1
+    fi
+    remove_rule
+    install -m 440 -o root -g root "$tmp" "$F"
     systemd-run --quiet --unit="$UNIT" --on-active="${MIN}m" /bin/rm -f "$F"
     logger -t claude-admin "on for $MIN minutes for $U"
-    echo "Admin access ON for $U until $(date -d "+$MIN min" '+%H:%M') ($MIN minutes)."
+    echo "Admin access is ON for $U until $(date -d "+$MIN min" '+%H:%M') ($MIN minutes)."
+    echo "Turn it off sooner with: claude-admin off"
     ;;
   off)
-    root "$@"
-    rm -f "$F"
-    systemctl stop "$UNIT.timer" 2>/dev/null || true
+    as_root "$@"
+    remove_rule
     logger -t claude-admin "off"
-    echo "Admin access OFF."
+    echo "Admin access is OFF."
     ;;
   status)
-    if sudo -n -k true 2>/dev/null; then   # -k: ignore a password you typed in the last minutes
-      left=$(systemctl list-timers "$UNIT.timer" --no-legend 2>/dev/null | awk '{print $1, $2, $3}')
-      echo "ON${left:+ (ends $left)}"
+    if sudo -n -k true 2>/dev/null; then   # -k: a password you typed a few minutes ago doesn't count
+      ends=$(systemctl list-timers "$UNIT.timer" --no-legend 2>/dev/null | awk 'NF {print $2, $3}' || true)
+      echo "Admin access is ON${ends:+ until $ends}."
     else
-      echo "OFF"
+      echo "Admin access is OFF."
     fi
     ;;
-  *) sed -n '2,7p' "$0"; exit 1 ;;
+  help|-h|--help) help ;;
+  *) echo "Unknown command: $cmd" >&2; echo >&2; help >&2; exit 1 ;;
 esac
